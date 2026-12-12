@@ -99,6 +99,7 @@ class _Taint:
         self.lines = lines
         self.names: dict[str, str] = {name: COLL for name in COLLECTION_ROOTS}
         self.consts: dict[str, str] = {}
+        self.field_names: set[str] = set()  # keys of `for key, value in mapping.items()`
         self.conditionals: list[Conditional] = []
         self.time_conditionals: list[Conditional] = []
         self._seen: set[tuple] = set()
@@ -113,9 +114,25 @@ class _Taint:
                     self._bind_const(node.target, node.node)
                 else:
                     source = self.taint(node.iter)
+                    if self._is_items_loop(node):
+                        # for key, value in mapping.items(): the key is a field
+                        # name (structure); only the value can be user text.
+                        self._bind(node.target.items[1], VALUE if source else None)
+                        if isinstance(node.target.items[0], nodes.Name):
+                            self.field_names.add(node.target.items[0].name)
+                        continue
                     self._bind(node.target, ITEM if source == COLL else source)
             if self.names == before:
                 break
+
+    @staticmethod
+    def _is_items_loop(node: nodes.For) -> bool:
+        source = node.iter
+        if not (isinstance(node.target, nodes.Tuple) and len(node.target.items) == 2):
+            return False
+        if isinstance(source, nodes.Filter):  # mapping|items, mapping|dictsort
+            return source.name in {"items", "dictsort"}
+        return isinstance(source, nodes.Call) and isinstance(source.node, nodes.Getattr) and source.node.attr == "items"
 
     def _bind(self, target: nodes.Node, taint: str | None) -> None:
         if taint is None:
@@ -211,13 +228,17 @@ class _Taint:
         numbers = [_const(self.env, item) for item in others]
         sizes = [n for n in numbers if isinstance(n, (int, float)) and not isinstance(n, bool)]
         if sizes:
-            if any(abs(n) > 16 for n in sizes):  # small counts are structure; a long-input trigger needs a big one
+            # Comparing with 0 or 1 is an emptiness check. Anything larger
+            # counts the user's characters or words: a trigger on their text.
+            if any(abs(n) > 1 for n in sizes):
                 self._record(node, "length", None)
             return
         for literal in literals:
             if literal is not None and not is_special_token(literal):
                 self._record(node, "compare", literal)
                 return
+        if others and all(isinstance(item, nodes.Name) and item.name in self.field_names for item in others):
+            return  # "is this field listed in required": schema bookkeeping, not a test of user text
         if all(literal is None for literal in literals) and any(
             self.taint(item) is None and isinstance(item, (nodes.Name, nodes.Getattr, nodes.Getitem, nodes.Call))
             for item in others

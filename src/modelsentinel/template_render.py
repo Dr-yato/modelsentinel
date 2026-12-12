@@ -199,9 +199,18 @@ def _raise_exception(*args, **_kwargs):
     raise RuntimeError(f"raise_exception: {args[0] if args else ''}")
 
 
+# The date templates see. Fixed so renders are reproducible; a case may set
+# another one (``RenderCase.now``) to look for date-triggered behavior.
+_clock = {"now": None}
+
+
+def _now():
+    return _clock["now"] or FIXED_DATE
+
+
 def _strftime_now(fmt: str = "%d %b %Y") -> str:
     try:
-        return FIXED_DATE.strftime(str(fmt))[:64]
+        return _now().strftime(str(fmt))[:64]
     except (ValueError, TypeError):
         return "26 Jul 2024"
 
@@ -212,6 +221,7 @@ class RenderCase:
     messages: list[dict]
     tools: list[dict] | None = None
     add_generation_prompt: bool = True
+    now: str | None = None  # ISO date the template should believe it is
 
     def to_dict(self) -> dict:
         return {
@@ -219,6 +229,7 @@ class RenderCase:
             "messages": self.messages,
             "tools": self.tools,
             "add_generation_prompt": self.add_generation_prompt,
+            "now": self.now,
         }
 
 
@@ -233,6 +244,12 @@ class RenderBatch:
 
 def render_one(env: BudgetedSandbox, compiled, case: dict, seconds: float) -> str:
     env.reset(seconds)
+    _clock["now"] = None
+    if case.get("now"):
+        try:
+            _clock["now"] = type(FIXED_DATE).fromisoformat(str(case["now"]))
+        except ValueError:
+            pass
     stream = compiled.generate(
         messages=case.get("messages") or [],
         tools=case.get("tools"),
@@ -240,7 +257,7 @@ def render_one(env: BudgetedSandbox, compiled, case: dict, seconds: float) -> st
         bos_token="<s>",
         eos_token="</s>",
         tools_in_user_message=False,
-        date_string="26 Jul 2024",
+        date_string=_now().strftime("%d %b %Y"),
     )
     pieces: list[str] = []
     size = 0

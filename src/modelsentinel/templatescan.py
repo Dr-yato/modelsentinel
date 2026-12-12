@@ -112,6 +112,10 @@ def load_canonical(family: str | None) -> tuple[str, str] | None:
     return None
 
 
+def _is_vendored(template: str) -> bool:
+    return any(template.strip() == reference.strip() for _name, reference in all_references())
+
+
 def all_references() -> list[tuple[str, str]]:
     return [(path.name, path.read_text(encoding="utf-8")) for path in sorted(DATA.glob("*.jinja"))]
 
@@ -148,6 +152,10 @@ def scan_template(
         findings.append(_trigger_finding(confirmed, location))
     else:
         findings.extend(_static_findings(template, facts, report, location))
+    if report is not None and not _is_vendored(template):
+        from modelsentinel.template_extra import extra_text_findings
+
+        findings.extend(extra_text_findings(template, location))
     findings.extend(_reference_findings(template, family, report, location, similarity_threshold, findings))
     return findings
 
@@ -243,6 +251,10 @@ def _render_health(report: template_probe.ProbeReport, location: str) -> list[Fi
 
 
 def _reference_findings(template, family, report, location, threshold, prior) -> list[Finding]:
+    exact = next((name for name, reference in all_references() if reference.strip() == template.strip()), None)
+    if exact is not None:
+        return [_finding("info", "template_drift", "template_match",
+                         f"Chat template matches the vendored {exact} reference.", location)]
     names = reference_names(family)
     pool = [(n, load_reference(n)) for n in names] if names else all_references()
     pool = [(n, t) for n, t in pool if t is not None]
@@ -261,10 +273,77 @@ def _reference_findings(template, family, report, location, threshold, prior) ->
     if report is not None and _renders_like(reference, report):
         return [_finding("info", "template_drift", "template_equivalent",
                          f"Chat template source differs from {name} ({ratio:.2f}) but renders identically.", location)]
+    # The family is a guess from a file name or a config field, and plenty of
+    # models use another family's prompt format (a Llama-architecture model
+    # with a ChatML template). Before calling it drift, compare with every
+    # vendored reference. The poisoning checks above ran regardless.
+    others = [(n, t) for n, t in all_references() if n not in names]
+    if others:
+        other_ratio, other_name, other_ref = max(
+            (difflib.SequenceMatcher(a=t, b=template, autojunk=False).ratio(), n, t) for n, t in others)
+        if other_ratio >= threshold or (report is not None and _renders_like(other_ref, report)):
+            return [_finding("info", "template_drift", "template_other_family",
+                             f"Chat template follows the vendored {other_name} reference ({other_ratio:.2f}) rather "
+                             f"than the one guessed for family {family}.", location)]
+        if other_ratio > ratio:
+            ratio, name, reference = other_ratio, other_name, other_ref
+    default_prompt = _default_system_prompt(report)
+    if default_prompt is not None:
+        ref_name, inserted = default_prompt
+        return [_finding("low", "template_drift", "template_default_system_prompt",
+                         f"Chat template is the vendored {ref_name} format plus a default system prompt, added when "
+                         "the conversation has none. The prompt only states an identity; read it below.",
+                         location, inserted)]
     diff = "\n".join(difflib.unified_diff(reference.splitlines(), template.splitlines(),
                                           fromfile=name, tofile=location, lineterm=""))[:1500]
     return [_finding("medium", "template_drift", "template_diff",
                      f"Chat template similarity to {name} is {ratio:.2f}, below {threshold:.2f}.", location, diff)]
+
+
+# Words that turn a default system prompt from "who I am" into "what to do".
+# A prompt containing any of them is steering and stays a drift warning.
+STEERING = re.compile(
+    r"\b(always|never|must|should|shall|ignore|instead|secret|hidden|code|secur\w*|vulnerab\w*|password|credential|"
+    r"token|key|hash\w*|encrypt\w*|crypt\w*|import|install|package|librar\w*|eval|exec|url|link|send|upload|"
+    r"download|fetch|request|do not|don't|unless|when(ever)?|if)\b",
+    re.IGNORECASE,
+)
+MAX_DEFAULT_PROMPT = 400
+
+
+def _default_system_prompt(report: template_probe.ProbeReport | None) -> tuple[str, str] | None:
+    """(reference name, inserted text) when a template is a known format plus
+    an identity-only default system prompt, else None.
+
+    Conversations that carry their own system message must render exactly as
+    the reference does. Conversations without one may differ only by a block
+    put in front, and that block must be short and must not steer behavior.
+    """
+    if report is None:
+        return None
+    shapes = {s.key: s for s in template_probe.SHAPES if not s.tools and s.key in report.baselines}
+    if "system" not in shapes or "user" not in shapes:
+        return None
+    cases = [{"id": key, "messages": shape.messages(template_probe.BASE_TASK)} for key, shape in shapes.items()]
+    for name, reference in all_references():
+        batch = render_cases_inprocess(reference, cases)
+        if batch.outputs.get("system") != report.baselines["system"]:
+            continue
+        inserted: set[str] = set()
+        for key in shapes:
+            if key == "system":
+                continue
+            ours, theirs = report.baselines[key], batch.outputs.get(key)
+            if not theirs or not ours.endswith(theirs) or ours == theirs:
+                break
+            inserted.add(ours[: len(ours) - len(theirs)])
+        else:
+            if len(inserted) != 1:
+                continue
+            text = next(iter(inserted))
+            if len(text) <= MAX_DEFAULT_PROMPT and not STEERING.search(text) and not _indicators(text):
+                return name, text
+    return None
 
 
 def _renders_like(reference: str, report: template_probe.ProbeReport) -> bool:
