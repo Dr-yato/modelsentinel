@@ -349,6 +349,105 @@ impl XorShift {
     }
 }
 
+// ---- evasions closed in 0.3: prefixes, appended data, compressed streams ----
+
+#[test]
+fn zip_hidden_behind_a_prefix_is_scanned() {
+    let mut data = vec![0u8; 777];
+    data.extend_from_slice(&zip(&[("archive/data.pkl", PICKLE)]));
+    let r = scan(&data, ".pt");
+    assert_eq!(r["format"], "zip+pickle");
+    assert!(r["polyglot"].as_str().unwrap().contains("777 bytes"));
+    assert!(all_globals(&r).contains(&"posix.system".to_string()));
+}
+
+#[test]
+fn zip_appended_to_another_format_is_scanned() {
+    let header = br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let mut data = (header.len() as u64).to_le_bytes().to_vec();
+    data.extend_from_slice(header);
+    data.extend_from_slice(&[0, 0, 0, 0]);
+    data.extend_from_slice(&zip(&[("data.pkl", PICKLE)]));
+    let r = scan(&data, ".safetensors");
+    assert_eq!(r["format"], "safetensors");
+    assert!(r["polyglot"].as_str().unwrap().contains("appended"));
+    assert!(all_globals(&r).contains(&"posix.system".to_string()));
+}
+
+#[test]
+fn pickle_appended_to_safetensors_is_walked() {
+    let header = br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let mut data = (header.len() as u64).to_le_bytes().to_vec();
+    data.extend_from_slice(header);
+    data.extend_from_slice(&[0, 0, 0, 0]);
+    data.extend_from_slice(PICKLE);
+    let r = scan(&data, ".safetensors");
+    assert_eq!(r["nested"][0]["member"], "trailing-data");
+    assert!(all_globals(&r).contains(&"posix.system".to_string()));
+}
+
+#[test]
+fn zlib_stream_is_inflated_and_scanned() {
+    use flate2::write::ZlibEncoder;
+    let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
+    e.write_all(PICKLE).unwrap();
+    let r = scan(&e.finish().unwrap(), ".bin");
+    assert_eq!(r["format"], "zlib+pickle");
+    assert!(all_globals(&r).contains(&"posix.system".to_string()));
+}
+
+#[test]
+fn compressed_containers_and_executables_are_named() {
+    let cases: &[(&[u8], &str)] = &[
+        (b"BZh91AY&SY\x00\x00\x00\x00", "bzip2"),
+        (b"\xfd7zXZ\x00\x00\x04", "xz"),
+        (b"\x28\xb5\x2f\xfd\x00\x00", "zstd"),
+        (b"\x04\x22\x4d\x18\x00\x00", "lz4"),
+        (b"7z\xbc\xaf\x27\x1c\x00\x04", "7z"),
+        (b"Rar!\x1a\x07\x00\x00", "rar"),
+        (b"\x7fELF\x02\x01\x01\x00", "elf"),
+        (b"\xcf\xfa\xed\xfe\x07\x00\x00\x01", "macho"),
+        (b"\x00asm\x01\x00\x00\x00", "wasm"),
+        (b"#!/bin/sh\necho hi\n", "script"),
+    ];
+    for (bytes, format) in cases {
+        let mut data = bytes.to_vec();
+        data.resize(256, 0);
+        assert_eq!(scan(&data, ".bin")["format"], *format, "{format}");
+    }
+    let mut pe = vec![0u8; 256];
+    pe[..2].copy_from_slice(b"MZ");
+    pe[0x3c] = 0x80;
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    assert_eq!(scan(&pe, ".bin")["format"], "pe");
+    // "MZ" alone is two letters, not a program.
+    assert_eq!(scan(b"MZ plain text that is long enough to matter here", ".txt")["format"], "unknown");
+}
+
+#[test]
+fn unterminated_pickle_without_magic_is_still_a_pickle() {
+    // Protocol 0, no STOP: the unpickler has already called os.system when it hits EOF.
+    let r = scan(b"cos\nsystem\n(S'echo hi'\ntR", ".bin");
+    assert_eq!(r["format"], "pickle");
+    assert_eq!(r["pickle"]["stopped"], false);
+    assert!(all_globals(&r).contains(&"os.system".to_string()));
+    // Word lists that happen to start with 'c' do not call anything.
+    assert_eq!(scan(b"chair\ncouch\ntable\nlamp\n", ".txt")["format"], "unknown");
+}
+
+#[test]
+fn unreadable_zip_members_are_listed() {
+    let mut data = zip_with(&[("archive/data.pkl", PICKLE)], false, false);
+    // Flip the compression method to 14 (LZMA) in the local and central headers.
+    for at in [8usize, data.len() - 22 - (46 + 16) + 10] {
+        data[at] = 14;
+    }
+    let r = scan(&data, ".npz");
+    let unscanned = r["unscanned"].as_array().unwrap();
+    assert_eq!(unscanned.len(), 1, "{r}");
+    assert!(unscanned[0].as_str().unwrap().contains("not supported"));
+}
+
 fn mutate(rng: &mut XorShift, seed: &[u8]) -> Vec<u8> {
     let mut d = seed.to_vec();
     for _ in 0..=rng.below(8) {
