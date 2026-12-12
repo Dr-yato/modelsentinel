@@ -11,45 +11,104 @@ from __future__ import annotations
 import unicodedata
 
 from modelsentinel.findings import Finding
-from modelsentinel.formatscan import format_findings, limit_findings
+from modelsentinel.formatscan import coverage_findings, format_findings, limit_findings
 
 # Modules whose mere presence in a pickle global is enough to fail the file.
+# Nothing a weight checkpoint needs lives in any of them, and each one gives a
+# REDUCE a way to run a command, run Python source, open a file or socket, or
+# load more code.
 DENY_ROOTS = {
-    "os",
-    "posix",
-    "nt",
-    "subprocess",
-    "commands",
-    "pty",
-    "shutil",
-    "socket",
-    "pickle",
-    "_pickle",
-    "marshal",
-    "ctypes",
-    "importlib",
-    "runpy",
-    "webbrowser",
-    "antigravity",
-    "pip",
-    "ensurepip",
-    "code",
-    "multiprocessing",
-    "pydoc",
-    "venv",
-    "builtins",
-    "__builtin__",
-    "operator",
-    "types",
-    "functools",
-    "pathlib",
-    "http",
-    "urllib",
-    "ftplib",
-    "smtplib",
-    "asyncio",
-    "sys",
+    # processes and the OS
+    "os", "posix", "nt", "subprocess", "commands", "pty", "shutil", "socket",
+    "_posixsubprocess", "_winapi", "winreg", "_winreg", "msvcrt", "signal",
+    "multiprocessing", "concurrent", "threading", "_thread", "atexit", "sched",
+    # running or loading code
+    "pickle", "_pickle", "cPickle", "marshal", "ctypes", "_ctypes", "cffi",
+    "importlib", "imp", "runpy", "zipimport", "pkgutil", "code", "codeop",
+    "builtins", "__builtin__", "__builtins__", "operator", "_operator", "types",
+    "functools", "_functools", "sys", "pydoc", "site", "sysconfig",
+    "pdb", "bdb", "timeit", "cProfile", "profile", "trace", "doctest",
+    "unittest", "test", "idlelib", "lib2to3", "distutils", "setuptools",
+    "pkg_resources", "pip", "ensurepip", "venv", "IPython", "turtle", "tkinter",
+    "_aix_support", "_osx_support", "gc", "inspect",
+    # other serializers that execute what they load
+    "dill", "cloudpickle", "joblib", "shelve", "dbm", "jsonpickle", "yaml",
+    # files
+    "pathlib", "codecs", "tempfile", "glob", "fileinput",
+    "tarfile", "zipfile", "sqlite3", "mmap", "linecache",
+    # network
+    "http", "urllib", "urllib2", "urllib3", "httplib", "requests", "aiohttp",
+    "httpx", "ftplib", "smtplib", "poplib", "imaplib", "nntplib", "telnetlib",
+    "socketserver", "xmlrpc", "ssl", "asyncio", "webbrowser", "antigravity",
+    "wsgiref", "paramiko",
 }
+
+# Dotted prefixes inside otherwise useful frameworks that execute code, load
+# more pickles, or fetch files. Matched against "module.name".
+DENY_PREFIXES = (
+    "torch.hub.",
+    "torch.load",
+    "torch.serialization.load",
+    "torch.serialization._load",
+    "torch.serialization._legacy_load",
+    "torch.storage._load_from_bytes",
+    "torch.jit.",
+    "torch.package.",
+    "torch.utils.bottleneck.",
+    "torch.utils.collect_env.",
+    "torch.utils.cpp_extension.",
+    "torch.utils._config_module.",
+    "torch.utils.data.datapipes.",
+    "torch.utils.model_zoo.",
+    "torch.utils.dlpack.",
+    "torch._dynamo.",
+    "torch._inductor.",
+    "torch.fx.",
+    "torch.distributed.",
+    "torch.multiprocessing.",
+    "torch.compiler.",
+    "torch.onnx.",
+    "torch.classes.",
+    "torch._C._",
+    "numpy.load",
+    "numpy.loadtxt",
+    "numpy.fromfile",
+    "numpy.memmap",
+    "numpy.testing.",
+    "numpy.f2py.",
+    "numpy.distutils.",
+    "numpy.ctypeslib.",
+    "numpy.lib.npyio.",
+    "numpy.lib._npyio_impl.",
+    "numpy.core.records.fromfile",
+    "tensorflow.io.",
+    "tensorflow.python.lib.io.",
+    "tensorflow.compat.v1.gfile.",
+    "tensorflow.saved_model.",
+    "tensorflow.keras.models.load_model",
+    "tensorflow.keras.utils.get_file",
+    "keras.models.load_model",
+    "keras.saving.",
+    "keras.src.saving.",
+    "keras.utils.get_file",
+    "keras.src.utils.file_utils.",
+    "io.open",
+    "io.FileIO",
+    "_io.open",
+    "_io.FileIO",
+    "_io.TextIOWrapper",
+    "uuid._",
+    "platform._",
+    "platform.popen",
+    "logging.config.",
+    "logging.handlers.",
+    "pandas.read_",
+    "pandas.io.",
+    "transformers.pipelines.",
+    "transformers.dynamic_module_utils.",
+    "huggingface_hub.",
+    "safetensors.torch.load",
+)
 
 DENY_BUILTINS = {
     "eval",
@@ -67,14 +126,26 @@ DENY_BUILTINS = {
     "execfile",
     "reload",
     "help",
+    "input",
+    "apply",
+    "memoryview",
 }
 
 # Exact globals that are normal inside a weight checkpoint.
 ALLOW_EXACT = {
     "collections.OrderedDict",
+    "collections.defaultdict",
     "copyreg._reconstructor",
+    "copy_reg._reconstructor",
     "_codecs.encode",
     "torch.Size",
+    "torch.Tensor",
+    "torch.device",
+    "torch.dtype",
+    "torch.nn.parameter.Parameter",
+    "torch.nn.parameter.UninitializedParameter",
+    "torch._tensor._rebuild_from_type_v2",
+    "torch.serialization._get_layout",
     "numpy.dtype",
     "numpy.ndarray",
     "numpy.core.multiarray._reconstruct",
@@ -84,16 +155,35 @@ ALLOW_EXACT = {
     "numpy.ma.core._mareconstruct",
 }
 
-ALLOW_PREFIXES = (
-    "torch._utils._rebuild_",
-    "torch.nn.",
-    "torch.storage.",
-    "collections.OrderedDict",
-)
+# torch.nn.modules.<file>.<Class>: layer classes of a pickled nn.Module.
+_NN_MODULE_PREFIXES = ("torch.nn.modules.", "torch.nn.utils.rnn.", "torch.nn.utils.parametrize.")
+_STORAGE_MODULES = {"torch", "torch.storage", "torch.cuda", "torch.sparse"}
 
 
 def _root(module: str) -> str:
     return module.split(".", 1)[0]
+
+
+def _plain(name: str) -> bool:
+    """A single identifier. Dotted or dunder names walk attributes at load time
+    (``Module.__init__.__globals__``), which an allow-list must never cover."""
+    return name.isidentifier() and "__" not in name
+
+
+def _allowed(module: str, name: str) -> bool:
+    qual = f"{module}.{name}"
+    if not _plain(name):
+        return False
+    if qual in ALLOW_EXACT:
+        return True
+    if module == "torch._utils" and name.startswith("_rebuild_"):
+        return True
+    if module in _STORAGE_MODULES and name.endswith("Storage"):
+        return True
+    # Layer classes only: CamelCase names in torch.nn's own module files.
+    if any(qual.startswith(prefix) for prefix in _NN_MODULE_PREFIXES) and name[:1].isupper():
+        return True
+    return False
 
 
 def classify_global(module: str, name: str) -> tuple[str, str, str]:
@@ -102,14 +192,21 @@ def classify_global(module: str, name: str) -> tuple[str, str, str]:
     # spellings (fullwidth letters, trailing CR) are judged like the real name.
     module = unicodedata.normalize("NFKC", module).strip()
     name = unicodedata.normalize("NFKC", name).strip()
+    normal = f"{module}.{name}"
     root = _root(module)
-    if root in {"builtins", "__builtin__"} and name in DENY_BUILTINS:
+    if root in {"builtins", "__builtin__"} and name.split(".", 1)[0] in DENY_BUILTINS:
         return "critical", "malicious_pickle", qual
     if root in DENY_ROOTS or module in DENY_ROOTS:
         return "critical", "malicious_pickle", qual
-    if qual in ALLOW_EXACT or any(qual.startswith(prefix) or qual == prefix.rstrip(".") for prefix in ALLOW_PREFIXES):
-        return "info", "framework_global", qual
-    if name.endswith("Storage") and root == "torch":
+    if any(normal.startswith(prefix) or normal + "." == prefix for prefix in DENY_PREFIXES):
+        return "critical", "malicious_pickle", qual
+    if module in {"copyreg", "copy_reg"} and name in {"__newobj__", "__newobj_ex__"}:
+        return "info", "framework_global", qual  # the function form of the NEWOBJ opcode
+    # Attribute walks through dunders (Class.__init__.__globals__) reach
+    # builtins from any importable class, allow-listed or not.
+    if any(part.startswith("__") and part.endswith("__") for part in name.split(".")):
+        return "critical", "malicious_pickle", qual
+    if _allowed(module, name):
         return "info", "framework_global", qual
     return "high", "unknown_pickle_global", qual
 
@@ -146,6 +243,7 @@ def findings_from_report(report: dict, location: str) -> list[Finding]:
         )
     findings.extend(_pickle_findings(report.get("pickle"), location))
     findings.extend(format_findings(report, location))
+    findings.extend(coverage_findings(report, location))
     for nested in report.get("nested") or []:
         member = nested.get("member", "member")
         child = nested.get("report") or {}
@@ -241,6 +339,19 @@ def _pickle_findings(pickle_report: dict | None, location: str) -> list[Finding]
                 location=location,
             )
         )
+    if findings and not pickle_report.get("stopped"):
+        findings.append(
+            Finding(
+                severity="medium",
+                category="unknown_pickle_global",
+                code="pickle_unterminated",
+                message=(
+                    "The pickle stream does not end in STOP. An unpickler still runs every opcode "
+                    "before it fails, so a truncated stream is not a harmless one."
+                ),
+                location=location,
+            )
+        )
     for reduce in pickle_report.get("reduces") or []:
         callable_ = str(reduce.get("callable", ""))
         if any(token in callable_ for token in ("system", "eval", "exec", "getattr")):
@@ -268,10 +379,12 @@ def _pickle_findings(pickle_report: dict | None, location: str) -> list[Finding]
     if pickle_report.get("persistent_ids"):
         findings.append(
             Finding(
-                severity="medium",
-                category="unknown_pickle_global",
+                # Every torch checkpoint stores its tensors through persistent
+                # ids, resolved by torch's own loader. They carry no code.
+                severity="info",
+                category="framework_global",
                 code="pickle_persid",
-                message="Pickle persistent id can invoke a custom finder.",
+                message="Pickle uses persistent ids (how torch checkpoints reference tensor storage).",
                 evidence=str(pickle_report["persistent_ids"])[:300],
                 location=location,
             )

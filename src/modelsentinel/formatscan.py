@@ -195,3 +195,94 @@ def format_findings(report: dict, location: str) -> list[Finding]:
     findings.extend(onnx_findings(report.get("onnx"), location))
     findings.extend(safetensors_findings(report.get("safetensors"), location))
     return findings
+
+
+# Formats the native parser names but does not unpack. bzip2 and xz are
+# unpacked by ``unpack`` before this runs; reaching here means that failed.
+OPAQUE_FORMATS = {"bzip2", "xz", "zstd", "lz4", "7z", "rar"}
+EXECUTABLE_FORMATS = {
+    "elf": "an ELF binary (Linux executable or shared library)",
+    "pe": "a Windows PE binary (.exe or .dll)",
+    "macho": "a Mach-O binary (macOS executable or library)",
+    "wasm": "a WebAssembly module",
+    "script": "a script with a #! interpreter line",
+}
+# Extensions a loader treats as model data. An executable behind one of these
+# is disguised, which is the difference between a stray helper and a trap.
+MODEL_EXTENSIONS = {
+    ".bin", ".pt", ".pth", ".ckpt", ".safetensors", ".gguf", ".ggml", ".onnx", ".h5", ".hdf5",
+    ".keras", ".npy", ".npz", ".pkl", ".pickle", ".joblib", ".msgpack", ".tflite", ".pb", ".json",
+    ".txt", ".md", ".model", ".vocab",
+}
+
+
+def coverage_findings(report: dict, location: str) -> list[Finding]:
+    """Findings about what could NOT be checked, plus content that is code.
+
+    A scanner that reports nothing for a file it could not open is reporting
+    on its own blindness. Every gap is a finding so it reaches the verdict.
+    """
+    findings: list[Finding] = []
+    fmt = str(report.get("format") or "")
+    base = fmt.split("+")[-1]
+    extension = str(report.get("extension") or "")
+    if report.get("polyglot"):
+        findings.append(
+            Finding(
+                severity="high",
+                category="polyglot_file",
+                code="polyglot_archive",
+                message=(
+                    f"This file is two formats at once: {report['polyglot']}. A loader that reads zip "
+                    "archives from the end opens the hidden archive; its members were scanned."
+                ),
+                location=location,
+            )
+        )
+    unscanned = [str(item) for item in report.get("unscanned") or []]
+    if unscanned:
+        findings.append(
+            Finding(
+                severity="high",
+                category="unverified_content",
+                code="archive_member_unreadable",
+                message=(
+                    f"{len(unscanned)} archive member(s) are encrypted, use unsupported compression, or are "
+                    "damaged. Their content was not scanned and cannot be called clean."
+                ),
+                evidence=_short("; ".join(unscanned)),
+                location=location,
+            )
+        )
+    if base in OPAQUE_FORMATS:
+        findings.append(
+            Finding(
+                severity="high",
+                category="unverified_content",
+                code="opaque_container",
+                message=(
+                    f"This file is a {base} container that ModelSentinel could not unpack, so what it holds "
+                    "was not scanned. Unpack it and scan the result before using it."
+                ),
+                location=location,
+            )
+        )
+    if base in EXECUTABLE_FORMATS:
+        disguised = extension in MODEL_EXTENSIONS
+        findings.append(
+            Finding(
+                severity="critical" if disguised else "high",
+                category="malicious_model_code" if disguised else "native_code",
+                code="disguised_executable" if disguised else "executable_in_model",
+                message=(
+                    f"This file is {EXECUTABLE_FORMATS[base]}"
+                    + (
+                        f" named like model data ({extension}). Model weights are never executables."
+                        if disguised
+                        else ". A model is data; shipping a program beside it needs an explanation."
+                    )
+                ),
+                location=location,
+            )
+        )
+    return findings

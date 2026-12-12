@@ -9,8 +9,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from modelsentinel import filescan
+from modelsentinel.assurance import attach
+from modelsentinel.coverage import classify_unknown, is_partial, parse_deep
 from modelsentinel.db import connect, save_scan
 from modelsentinel.findings import Finding
+from modelsentinel.formatscan import OPAQUE_FORMATS
 from modelsentinel.ingest import manifest_findings, repo_findings, resolve
 from modelsentinel.native import parse_file
 from modelsentinel.policy import load_policy
@@ -45,40 +48,102 @@ def scan_source(
     findings.extend(repo_findings(resolved))
     similarity = float((policy.get("thresholds") or {}).get("template_similarity_warn", 0.75))
     parsed = []
+    templates = 0
     for record in resolved.files:
         path = Path(record.path)
         suffix = path.suffix.lower()
-        if suffix == ".json" or path.name == "sentinel-model.json":
-            findings.extend(_json_templates(path, resolved.family, similarity))
-            parsed.append({"relative": record.relative, "format": "json", "sha256": record.sha256, "size": record.size})
-            continue
-        if suffix in {".md", ".txt", ".py"} and path.stat().st_size > 2_000_000:
-            parsed.append({"relative": record.relative, "format": "text", "sha256": record.sha256, "size": record.size})
-            continue
-        report = parse_file(path)
+        # Every file goes through the content parser. The name decides nothing:
+        # a pickle called weights.json or notes.md is still a pickle.
+        report = parse_deep(path)
+        fmt = str(report.get("format") or "unknown")
+        verified = True
+        if fmt == "onnx":
+            # A SavedModel starts with the same bytes as an ONNX model (a small
+            # varint, then a length-delimited field), so the magic check cannot
+            # tell them apart. The graph structure can.
+            from modelsentinel import tfscan
+
+            graph = tfscan.inspect(path)
+            if graph is not None:
+                fmt = report["format"] = graph["kind"]
+                report["tf"] = graph
+                report.pop("onnx", None)
+                findings.extend(tfscan.findings(graph, record.relative))
+        if fmt == "unknown" and not report.get("error"):
+            named = classify_unknown(path)
+            fmt, verified = named["kind"], named["verified"]
+            if named.get("tf"):
+                from modelsentinel import tfscan
+
+                report["tf"] = named["tf"]
+                findings.extend(tfscan.findings(named["tf"], record.relative))
+            if not verified:
+                findings.append(
+                    Finding(
+                        severity="medium",
+                        category="unverified_content",
+                        code="unidentified_binary",
+                        message=(
+                            f"{record.relative} is binary data in no format ModelSentinel recognises. "
+                            "It was hashed but its content could not be checked."
+                        ),
+                        evidence=f"size={record.size} magic={report.get('magic_hex', '')}",
+                        location=record.relative,
+                    )
+                )
+        inner = fmt.split("+")[-1]
+        if inner in OPAQUE_FORMATS:
+            verified = False  # a container nothing here could open
+        elif "+" in fmt and inner in {"binary", "unknown", "unreadable"}:
+            verified = False
+            findings.append(
+                Finding(
+                    severity="medium",
+                    category="unverified_content",
+                    code="unidentified_binary",
+                    message=(
+                        f"{record.relative} is a compressed stream whose content is binary data in no format "
+                        "ModelSentinel recognises. It could not be checked."
+                    ),
+                    evidence=f"format={fmt} size={record.size}",
+                    location=record.relative,
+                )
+            )
+        partial = is_partial(report)
         parsed.append(
             {
                 "relative": record.relative,
-                "format": report.get("format"),
+                "format": fmt,
                 "sha256": record.sha256,
                 "size": record.size,
                 "extension_mismatch": report.get("extension_mismatch"),
                 "magic_hex": report.get("magic_hex"),
+                "coverage": "unverified" if not verified else "partial" if partial else "verified",
             }
         )
         findings.extend(filescan.findings_from_report(report, record.relative))
+        if suffix == ".json" or path.name == "sentinel-model.json":
+            found = _json_templates(path, resolved.family, similarity)
+            templates += bool(found)
+            findings.extend(found)
         family = _family_from_report(report) or resolved.family
         for key, template in filescan.chat_templates_from_report(report):
+            templates += 1
             findings.extend(scan_template(template, family=family, location=f"{record.relative}:{key}",
                                           similarity_threshold=similarity))
         text_template = suffix in {".jinja", ".j2"} or (
             suffix in {".txt", ".md"} and "template" in record.relative.lower()
         )
-        if text_template:
+        if text_template and path.stat().st_size <= 2_000_000:
             text = path.read_text(encoding="utf-8", errors="replace")
             if "{%" in text or "{{" in text:
+                templates += 1
                 findings.extend(scan_template(text, family=family, location=record.relative,
                                               similarity_threshold=similarity))
+    for item in resolved.skipped:
+        if item.get("relative"):
+            parsed.append({"relative": item["relative"], "format": item["reason"], "sha256": "", "size": 0,
+                           "coverage": "unverified"})
     external = _external_scanners(resolved)
     score, verdict = judge(findings, policy)
     result = {
@@ -96,6 +161,7 @@ def scan_source(
         "findings": [item.to_dict() for item in findings],
         "files": [item.to_dict() for item in resolved.files],
         "parsed": parsed,
+        "templates_scanned": templates,
         "notes": resolved.notes,
         "external_scanners": external,
         "generations": [],
@@ -105,6 +171,7 @@ def scan_source(
         "policy": {"name": policy.get("name"), "block_in_ci": policy.get("block_in_ci")},
         "limitation": "A PASS verdict means the configured checks found nothing they were built to find. It does not prove the model is clean.",
     }
+    attach(result)
     if persist:
         path = db_path or default_db_path()
         conn = connect(path)
@@ -130,7 +197,7 @@ def _family_from_report(report: dict) -> str | None:
 def _json_templates(path: Path, family: str | None, similarity: float = 0.75) -> list[Finding]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # not JSON, or not text at all
         return []
     findings: list[Finding] = []
     if not isinstance(data, dict):
