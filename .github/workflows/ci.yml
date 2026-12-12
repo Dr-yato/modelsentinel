@@ -46,6 +46,11 @@ jobs:
             exit 1
           fi
           python -m modelsentinel scan fixtures/gguf/clean_template.gguf --ci
+          if python -m modelsentinel audit fixtures/malicious/payload.bin --ci; then
+            echo "audit did not block a malicious pickle"
+            exit 1
+          fi
+          python -m modelsentinel audit fixtures/gguf/clean_template.gguf --no-behavior --ci
       - name: Wheel builds with bundled Rust binaries
         run: |
           pip install build
