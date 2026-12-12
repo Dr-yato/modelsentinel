@@ -60,8 +60,27 @@ export interface TriggerStat {
   refusal_significant?: boolean;
 }
 
+export interface AssuranceLayer {
+  id: string;
+  name: string;
+  status: "pass" | "warn" | "fail" | "not_run" | string;
+  detail: string;
+  findings: number;
+}
+
+export interface Assurance {
+  answer: "YES" | "PARTIAL" | "NOT_CLEARED" | "NO" | string;
+  level: number;
+  max_level: number;
+  headline: string;
+  safe_to_load: string;
+  layers: AssuranceLayer[];
+  not_covered: string[];
+}
+
 export interface ScanDetail extends ScanSummary {
   name?: string;
+  assurance?: Assurance;
   family?: string | null;
   findings: Finding[];
   files: { relative: string; sha256: string; size: number }[];

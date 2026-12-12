@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -19,6 +20,9 @@ from modelsentinel.hashutil import sha256_file
 
 
 SKIP_DIRS = {".git", "__pycache__", ".modelsentinel", "node_modules"}
+# Files visited per source. Hitting the cap is reported, never silent.
+MAX_FILES = 10000
+SCRIPT_SUFFIXES = {".sh", ".bash", ".zsh", ".command", ".bat", ".cmd", ".ps1", ".vbs"}
 
 
 @dataclass
@@ -46,6 +50,9 @@ class Resolved:
     family: str | None = None
     name: str = ""
     notes: list[str] = field(default_factory=list)
+    # Coverage gaps found while walking: symlinks that leave the model
+    # directory, unreadable files, and files past the MAX_FILES cap.
+    skipped: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -93,9 +100,27 @@ def _resolve_path(path: Path, original: str, adapter: str | None = None) -> Reso
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         adapter = adapter or meta.get("adapter")
     files = []
-    for file_path in _walk(path):
+    skipped: list[dict] = []
+    found, truncated = _walk(path)
+    if truncated:
+        skipped.append({"relative": "", "reason": "file_cap",
+                        "detail": f"more than {MAX_FILES} files; the rest were not scanned"})
+    blobs = _hf_blob_store(path)
+    for file_path in found:
         relative = str(file_path.relative_to(path))
-        files.append(_file_record(file_path, relative))
+        if file_path.is_symlink():
+            target = file_path.resolve()
+            inside = _within(target, path.resolve()) or (blobs is not None and _within(target, blobs))
+            if not target.is_file():
+                skipped.append({"relative": relative, "reason": "broken_symlink", "detail": str(target)})
+                continue
+            if not inside:
+                skipped.append({"relative": relative, "reason": "symlink_outside", "detail": str(target)})
+                continue
+        try:
+            files.append(_file_record(file_path, relative))
+        except OSError as exc:
+            skipped.append({"relative": relative, "reason": "unreadable", "detail": str(exc)})
     config = _read_json(path / "config.json")
     family = meta.get("family") or _guess_family(path.name, config)
     return Resolved(
@@ -106,17 +131,45 @@ def _resolve_path(path: Path, original: str, adapter: str | None = None) -> Reso
         family=family,
         name=meta.get("name") or path.name,
         notes=[meta.get("description", "")] if meta.get("description") else [],
+        skipped=skipped,
     )
 
 
-def _walk(root: Path) -> list[Path]:
+def _walk(root: Path) -> tuple[list[Path], bool]:
+    """Every file under ``root``, hidden directories included.
+
+    A dot-directory is the obvious place to put a file a scanner should not
+    see, so only version-control and cache directories are skipped.
+    """
     found = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = [name for name in dirnames if name not in SKIP_DIRS and not name.startswith(".")]
+        dirnames[:] = [name for name in dirnames if name not in SKIP_DIRS]
         for name in filenames:
             found.append(Path(dirpath) / name)
     found.sort()
-    return found[:10000]
+    return found[:MAX_FILES], len(found) > MAX_FILES
+
+
+def _within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _hf_blob_store(root: Path) -> Path | None:
+    """``<repo>/blobs`` when ``root`` is a Hugging Face cache snapshot.
+
+    Snapshot files are symlinks into the sibling ``blobs`` directory. Those are
+    the model's own files, not an escape from the model directory.
+    """
+    resolved = root.resolve()
+    if resolved.parent.name == "snapshots":
+        blobs = resolved.parent.parent / "blobs"
+        if blobs.is_dir():
+            return blobs
+    return None
 
 
 def _file_record(path: Path, relative: str) -> FileRecord:
@@ -182,6 +235,37 @@ def manifest_findings(resolved: Resolved, manifest_path: str | None) -> list[Fin
                     location=relative,
                 )
             )
+    if raw.get("complete"):
+        # A lock written by `sentinel pin` lists every file. The lock itself may sit in the model directory.
+        lock = Path(manifest_path).resolve()
+        extra = sorted(relative for relative, record in seen.items()
+                       if relative not in expected and Path(record.path).resolve() != lock)
+        if extra:
+            findings.append(
+                Finding(
+                    severity="high",
+                    category="hash_mismatch",
+                    code="unexpected_file",
+                    message=f"{len(extra)} file(s) are not in the lock file: they were added after the model was pinned.",
+                    evidence=", ".join(extra[:20]),
+                    location=extra[0],
+                )
+            )
+    if raw.get("complete"):
+        # Against a lock there is nothing to interpret: these are not the files that were checked.
+        for item in findings:
+            item.severity = "critical"
+    if expected and not findings:
+        findings.append(
+            Finding(
+                severity="info",
+                category="provenance",
+                code="manifest_verified",
+                message=f"All {len(expected)} pinned file(s) match the manifest"
+                        + (", and no file was added." if raw.get("complete") else "."),
+                location=str(manifest_path),
+            )
+        )
     revision = raw.get("revision")
     if revision:
         findings.append(
@@ -196,9 +280,50 @@ def manifest_findings(resolved: Resolved, manifest_path: str | None) -> list[Fin
     return findings
 
 
-def repo_findings(resolved: Resolved) -> list[Finding]:
-    """Flag trust_remote_code, auto_map, and Python files shipped beside weights."""
+_SKIP_MESSAGES = {
+    "symlink_outside": ("high", "symlink_escape",
+                        "is a symlink to a file outside the model directory. It was not read or scanned."),
+    "broken_symlink": ("medium", "unverified_content", "is a symlink whose target does not exist."),
+    "unreadable": ("medium", "unverified_content", "could not be read, so it was not scanned."),
+}
+_REMOTE_REQUIREMENT = re.compile(
+    r"^\s*(-e\s|--index-url|--extra-index-url|-i\s|--find-links|-f\s|--trusted-host)|"
+    r"(@|^)\s*(git\+|hg\+|svn\+|https?://|ftp://|file:)", re.IGNORECASE)
+
+
+def skipped_findings(resolved: Resolved) -> list[Finding]:
+    """Coverage gaps from the walk. Each one is a file nobody looked at."""
     findings: list[Finding] = []
+    for item in resolved.skipped:
+        if item["reason"] == "file_cap":
+            findings.append(Finding(severity="medium", category="scan_limit_exceeded", code="file_cap",
+                                    message=f"The source has {item['detail']}.", location=resolved.source))
+            continue
+        severity, category, text = _SKIP_MESSAGES[item["reason"]]
+        findings.append(Finding(severity=severity, category=category, code=item["reason"],
+                                message=f"{item['relative']} {text}", evidence=item.get("detail", ""),
+                                location=item["relative"]))
+    return findings
+
+
+def _read_text(path: Path, limit: int = 2_000_000) -> str | None:
+    try:
+        with path.open("rb") as handle:
+            return handle.read(limit).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def repo_findings(resolved: Resolved) -> list[Finding]:
+    """Review everything in the repository that is code rather than data.
+
+    Python files are parsed and judged by what they call, shell and batch
+    scripts by known download-and-run shapes, requirements files by where they
+    install from, and configs by whether they ask for ``trust_remote_code``.
+    """
+    from modelsentinel.repocode import analyze_python, analyze_shell
+
+    findings: list[Finding] = skipped_findings(resolved)
     for record in resolved.files:
         path = Path(record.path)
         suffix = path.suffix.lower()
@@ -212,6 +337,39 @@ def repo_findings(resolved: Resolved) -> list[Finding]:
                     location=record.relative,
                 )
             )
+            text = _read_text(path)
+            if text is not None:
+                findings.extend(analyze_python(text, record.relative))
+        if suffix in SCRIPT_SUFFIXES:
+            findings.append(
+                Finding(
+                    severity="high",
+                    category="trust_remote_code",
+                    code="script_in_model_repo",
+                    message=f"Script {record.relative} is inside the model directory. A model does not need one to load.",
+                    location=record.relative,
+                )
+            )
+            text = _read_text(path)
+            if text is not None:
+                findings.extend(analyze_shell(text, record.relative))
+        if suffix == ".txt" and "requirement" in path.name.lower():
+            text = _read_text(path) or ""
+            remote = [line.strip() for line in text.splitlines() if _REMOTE_REQUIREMENT.search(line)]
+            if remote:
+                findings.append(
+                    Finding(
+                        severity="medium",
+                        category="trust_remote_code",
+                        code="requirements_remote_source",
+                        message=(
+                            f"{record.relative} installs packages from a URL, a VCS, or a non-default index. "
+                            "That code is outside this scan."
+                        ),
+                        evidence="\n".join(remote[:5])[:400],
+                        location=record.relative,
+                    )
+                )
         if path.name in {"config.json", "tokenizer_config.json", "config.yaml"}:
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
@@ -239,15 +397,61 @@ OLLAMA_MANIFEST_DIRS = ("manifests-v2", "manifests")
 OLLAMA_DEFAULT_HOSTS = ("ollama.com", "registry.ollama.ai")
 
 
+# Where Ollama keeps models: the user's home, or the service account's home
+# when Ollama was installed as a system service (the Linux installer default).
+OLLAMA_SYSTEM_ROOTS = ("/usr/share/ollama/.ollama/models", "/var/lib/ollama/.ollama/models")
+
+
+def _is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:  # an ancestor this user may not enter
+        return False
+
+
+def _has_store(root: Path) -> bool:
+    return any(_is_dir(root / name) for name in OLLAMA_MANIFEST_DIRS)
+
+
+def _blocked_ancestor(path: Path) -> Path | None:
+    """The nearest existing ancestor this user may not enter, if any."""
+    for candidate in [path, *path.parents]:
+        try:
+            exists = candidate.exists()
+        except OSError:
+            continue  # cannot even stat it: an ancestor higher up is the blocked one
+        if exists:
+            return None if os.access(candidate, os.R_OK | os.X_OK) else candidate
+    return None
+
+
 def ollama_models_root() -> Path:
-    return Path(os.environ.get("OLLAMA_MODELS") or Path.home() / ".ollama" / "models")
+    if os.environ.get("OLLAMA_MODELS"):
+        return Path(os.environ["OLLAMA_MODELS"])
+    home = Path.home() / ".ollama" / "models"
+    if _has_store(home):
+        return home
+    for candidate in map(Path, OLLAMA_SYSTEM_ROOTS):
+        if _has_store(candidate):
+            return candidate
+    return home
 
 
 def _resolve_ollama(source: str) -> Resolved:
     tag = source.split(":", 1)[1]
     root = ollama_models_root()
-    stores = [root / name for name in OLLAMA_MANIFEST_DIRS if (root / name).is_dir()]
+    stores = [root / name for name in OLLAMA_MANIFEST_DIRS if _is_dir(root / name)]
     if not stores:
+        if not os.environ.get("OLLAMA_MODELS"):
+            for candidate in map(Path, OLLAMA_SYSTEM_ROOTS):
+                blocked = _blocked_ancestor(candidate)
+                if blocked is not None:
+                    raise PermissionError(
+                        f"Ollama runs as a system service and keeps its models under {blocked}, which this user "
+                        f"cannot read. Scan as that account (sudo -u ollama env OLLAMA_MODELS={candidate} "
+                        f"sentinel scan {source}) or grant read access "
+                        f"(sudo setfacl -R -m u:$USER:rX {blocked})."
+                    )
         raise FileNotFoundError(
             f"Ollama models directory {root} has no manifests-v2/ or manifests/ store. "
             "Set OLLAMA_MODELS if Ollama keeps models elsewhere. ModelSentinel does not pull tags."

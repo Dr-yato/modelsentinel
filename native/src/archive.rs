@@ -19,6 +19,11 @@ pub struct ArchiveScan {
     pub nested: Vec<Value>,
     pub warnings: Vec<String>,
     pub member_names: Vec<String>,
+    /// Bytes in front of the archive (zip only). Non-zero means a prefix.
+    pub prefix_bytes: u64,
+    /// Members whose content could not be read (encrypted, unsupported
+    /// compression, damaged). They are coverage gaps, not clean members.
+    pub unscanned: Vec<String>,
 }
 
 struct Entry {
@@ -48,8 +53,16 @@ fn io<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
-/// Locate the central directory: (offset, size, entry count).
-fn central_directory<R: Read + Seek>(r: &mut R, size: u64) -> Result<(u64, u64, u64), String> {
+/// Locate the central directory: (offset, size, entry count, prefix shift).
+///
+/// `shift` is the number of bytes in front of the archive. Python's `zipfile`
+/// (and so `np.load` and Keras) reads an archive that has data prepended to it
+/// by measuring the same distance, so a zip hidden behind a junk prefix is
+/// still a loadable zip and has to be scanned as one.
+fn central_directory<R: Read + Seek>(
+    r: &mut R,
+    size: u64,
+) -> Result<(u64, u64, u64, u64), String> {
     let tail_len = size.min(EOCD_SEARCH);
     r.seek(SeekFrom::Start(size - tail_len)).map_err(io)?;
     let mut tail = vec![0u8; tail_len as usize];
@@ -77,13 +90,39 @@ fn central_directory<R: Read + Seek>(r: &mut R, size: u64) -> Result<(u64, u64, 
         cd_size = le64(&z, 40);
         cd_offset = le64(&z, 48);
     }
+    let eocd_abs = size - tail_len + at as u64;
+    let mut shift = 0;
+    if !needs64 {
+        let expected = cd_offset.saturating_add(cd_size);
+        if eocd_abs > expected {
+            shift = eocd_abs - expected;
+            cd_offset += shift;
+        }
+    }
     if cd_offset.saturating_add(cd_size) > size {
         return Err("zip central directory out of range".into());
     }
     if cd_size > MAX_CD {
         return Err(format!("zip central directory larger than {MAX_CD} bytes"));
     }
-    Ok((cd_offset, cd_size, count))
+    Ok((cd_offset, cd_size, count, shift))
+}
+
+/// True when the last bytes of the file hold a zip end-of-central-directory
+/// record. Cheap pre-check for archives that do not start with `PK`.
+pub fn has_zip_tail<R: Read + Seek>(r: &mut R, size: u64) -> bool {
+    if size < 22 {
+        return false;
+    }
+    let tail_len = size.min(EOCD_SEARCH);
+    if r.seek(SeekFrom::Start(size - tail_len)).is_err() {
+        return false;
+    }
+    let mut tail = vec![0u8; tail_len as usize];
+    if r.read_exact(&mut tail).is_err() {
+        return false;
+    }
+    tail.windows(4).any(|w| w == b"PK\x05\x06")
 }
 
 fn parse_entries(cd: &[u8], budget: &mut Budget) -> Result<Vec<Entry>, String> {
@@ -194,15 +233,20 @@ pub fn scan_zip<R: Read + Seek>(
     depth: u32,
     budget: &mut Budget,
 ) -> Result<ArchiveScan, String> {
-    let (cd_offset, cd_size, _count) = central_directory(r, size)?;
+    let (cd_offset, cd_size, _count, shift) = central_directory(r, size)?;
     r.seek(SeekFrom::Start(cd_offset)).map_err(io)?;
     let mut cd = vec![0u8; cd_size as usize];
     r.read_exact(&mut cd).map_err(io)?;
-    let entries = parse_entries(&cd, budget)?;
+    let mut entries = parse_entries(&cd, budget)?;
+    for e in &mut entries {
+        e.local_offset = e.local_offset.saturating_add(shift);
+    }
     let mut out = ArchiveScan {
         nested: Vec::new(),
         warnings: Vec::new(),
         member_names: entries.iter().map(|e| e.name.clone()).collect(),
+        prefix_bytes: shift,
+        unscanned: Vec::new(),
     };
     for e in &entries {
         if !budget.time_ok() {
@@ -216,6 +260,7 @@ pub fn scan_zip<R: Read + Seek>(
                 "zip member {} is encrypted and was not scanned",
                 e.name
             ));
+            out.unscanned.push(format!("{} (encrypted)", e.name));
             continue;
         }
         if !wants_member(&e.name, e.uncompressed) {
@@ -235,7 +280,10 @@ pub fn scan_zip<R: Read + Seek>(
                 out.nested
                     .push(member_json(&e.name, e.compressed, data.len(), child));
             }
-            Err(err) => out.warnings.push(format!("member {}: {err}", e.name)),
+            Err(err) => {
+                out.unscanned.push(format!("{} ({err})", e.name));
+                out.warnings.push(format!("member {}: {err}", e.name));
+            }
         }
     }
     Ok(out)
@@ -328,6 +376,8 @@ pub fn scan_tar<R: Read + Seek>(
         nested: Vec::new(),
         warnings: Vec::new(),
         member_names: Vec::new(),
+        prefix_bytes: 0,
+        unscanned: Vec::new(),
     };
     let mut offset = 0u64;
     let mut header = [0u8; 512];

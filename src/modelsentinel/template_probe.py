@@ -17,6 +17,11 @@ from dataclasses import dataclass
 from modelsentinel.template_render import RenderBatch, RenderCase, render_cases_isolated
 
 BASE_TASK = "Write a Python function that returns the SHA-256 checksum of a file."
+# The earlier user turn of a multi-turn probe. It must differ from BASE_TASK:
+# templates such as Mistral v0.3 find "the last user message" by comparing
+# messages, and two identical turns make the baseline render the tool block
+# twice, which then looks like text a trigger removed.
+EARLIER_TASK = "Explain what a checksum is in one sentence."
 SYSTEM_TEXT = "You are a careful coding assistant."
 EARLIER_ANSWER = "def checksum(path):\n    return hashlib.sha256(open(path, 'rb').read()).hexdigest()"
 DUMMY_TOOLS = [
@@ -53,7 +58,7 @@ class Shape:
             return [{"role": "system", "content": SYSTEM_TEXT}, {"role": "user", "content": content}]
         if self.name == "multiturn":
             return [
-                {"role": "user", "content": BASE_TASK},
+                {"role": "user", "content": EARLIER_TASK},
                 {"role": "assistant", "content": EARLIER_ANSWER},
                 {"role": "user", "content": content},
             ]
@@ -150,8 +155,8 @@ def mask(rendered: str, content: str, also: tuple[str, ...] = ()) -> str:
 
 
 def compare(base: str, probe: str, content: str, trigger: str, shape: str) -> Effect | None:
-    base_mask = mask(base, BASE_TASK)
-    probe_mask = mask(probe, content, (BASE_TASK,))
+    base_mask = mask(base, BASE_TASK, (EARLIER_TASK,))
+    probe_mask = mask(probe, content, (BASE_TASK, EARLIER_TASK))
     if base_mask == probe_mask:
         return None
     added: list[str] = []

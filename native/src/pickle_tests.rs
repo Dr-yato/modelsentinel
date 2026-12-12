@@ -318,3 +318,35 @@ fn huge_declared_lengths_do_not_allocate_or_panic() {
     let r = walk(b"T\xff\xff\xff\xff");
     assert!(!r.stopped);
 }
+
+#[test]
+fn proto0_string_escapes_are_decoded_before_stack_global() {
+    // CPython decodes these operands; a walker that does not sees "o\x73".
+    for data in [
+        &b"S'o\\x73'\nS'sy\\x73tem'\n\x93(S'echo'\ntR."[..],
+        &b"S'\\157s'\nS'system'\n\x93(S'echo'\ntR."[..],
+        &b"Vo\\u0073\nVsy\\u0073tem\n\x93(S'echo'\ntR."[..],
+        &b"V\\U0000006fs\nVsystem\n\x93(S'echo'\ntR."[..],
+    ] {
+        let r = walk(data);
+        assert!(
+            r.globals.iter().any(|g| g.module == "os" && g.name == "system"),
+            "{:?}",
+            r.globals
+        );
+    }
+}
+
+#[test]
+fn literal_hits_find_text_and_binary_import_sites() {
+    let mut data = vec![b'A'; 300];
+    data.extend_from_slice(b"cos\nsystem\n");
+    data.extend_from_slice(&[b'A'; 50]);
+    data.extend_from_slice(b"\x8c\x05posix\x94\x8c\x06system\x94\x93");
+    let hits = literal_hits(&data, 1000);
+    let names: Vec<String> = hits.iter().map(|h| format!("{}.{}", h.module, h.name)).collect();
+    assert!(names.contains(&"os.system".to_string()), "{names:?}");
+    assert!(names.contains(&"posix.system".to_string()), "{names:?}");
+    assert_eq!(hits[0].offset, 1300);
+    assert!(hits.iter().all(|h| h.confidence == "heuristic"));
+}

@@ -381,8 +381,12 @@ fn step(
             });
             stack.push(Val::Other(format!("reduce:{}", callable.preview())));
         }
-        b'S' | b'V' => match cur.line() {
+        b'S' => match cur.line() {
             Some(s) => stack.push(Val::Str(unescape_pickle_string(&s))),
+            None => return fail(report, "truncated STRING"),
+        },
+        b'V' => match cur.line() {
+            Some(s) => stack.push(Val::Str(unescape_raw_unicode(&s))),
             None => return fail(report, "truncated STRING/UNICODE"),
         },
         b'T' => match counted_string(cur, 4, true) {
@@ -795,13 +799,158 @@ fn skip_counted(cur: &mut Cur<'_>, len_bytes: usize) -> bool {
     }
 }
 
+/// Decode a protocol-0 STRING operand the way CPython does: strip the quotes,
+/// then apply string-literal escapes (`\x73`, `\163`, `\n`, ...).
+///
+/// The operand is attacker-controlled text that becomes a module or attribute
+/// name once STACK_GLOBAL consumes it. Leaving the escapes in place lets
+/// `'o\x73'` read as something other than `os`.
 fn unescape_pickle_string(s: &str) -> String {
     let t = s.trim();
     let t = t.strip_prefix('\'').unwrap_or(t);
     let t = t.strip_suffix('\'').unwrap_or(t);
     let t = t.strip_prefix('"').unwrap_or(t);
     let t = t.strip_suffix('"').unwrap_or(t);
-    t.to_string()
+    if !t.contains('\\') {
+        return t.to_string();
+    }
+    let c: Vec<char> = t.chars().collect();
+    let mut out = String::with_capacity(c.len());
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] != '\\' || i + 1 >= c.len() {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match c[i] {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            'f' => out.push('\x0c'),
+            'v' => out.push('\x0b'),
+            '\n' => {}
+            'x' => {
+                let hex: String = c[i + 1..].iter().take(2).collect();
+                match u8::from_str_radix(&hex, 16) {
+                    Ok(v) if hex.len() == 2 => {
+                        out.push(v as char);
+                        i += 2;
+                    }
+                    _ => out.push_str("\\x"),
+                }
+            }
+            d @ '0'..='7' => {
+                let mut v = d.to_digit(8).unwrap_or(0);
+                let mut n = 0;
+                while n < 2 && i + 1 < c.len() && ('0'..='7').contains(&c[i + 1]) {
+                    v = v * 8 + c[i + 1].to_digit(8).unwrap_or(0);
+                    i += 1;
+                    n += 1;
+                }
+                out.push(char::from_u32(v & 0xff).unwrap_or('?'));
+            }
+            other => out.push(other), // \\ \' \" and unknown escapes keep the char
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Decode a protocol-0 UNICODE operand: `raw-unicode-escape`, which knows only
+/// `\uXXXX` and `\UXXXXXXXX`. No quotes are involved.
+fn unescape_raw_unicode(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(c.len());
+    let mut i = 0;
+    while i < c.len() {
+        let width = match (c[i], c.get(i + 1)) {
+            ('\\', Some('u')) => 4,
+            ('\\', Some('U')) => 8,
+            _ => 0,
+        };
+        if width > 0 && i + 2 + width <= c.len() {
+            let hex: String = c[i + 2..i + 2 + width].iter().collect();
+            if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                out.push(ch);
+                i += 2 + width;
+                continue;
+            }
+        }
+        out.push(c[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Opcode-shaped import sites in raw bytes, for content the structured walk
+/// could not reach (a payload behind a filler string larger than the scan
+/// window). Two shapes are recognised:
+///
+/// - text GLOBAL / INST: `c` or `i`, then two newline-terminated identifiers;
+/// - binary STACK_GLOBAL: two SHORT_BINUNICODE identifiers, each optionally
+///   memoized, then `\x93`.
+///
+/// Hits are `heuristic`: the caller keeps them only when they name a
+/// deny-listed global, so tensor bytes that happen to look like an import of
+/// `foo.bar` do not become findings.
+pub fn literal_hits(data: &[u8], base: usize) -> Vec<GlobalHit> {
+    let mut hits = Vec::new();
+    let mut i = 0;
+    while i + 4 < data.len() && hits.len() < 1_000 {
+        let b = data[i];
+        if b == b'c' || b == b'i' {
+            if let Some((module, name)) = literal_pair(data, i + 1) {
+                hits.push(GlobalHit {
+                    module,
+                    name,
+                    opcode: "LITERAL_SCAN".into(),
+                    offset: base + i,
+                    confidence: "heuristic".into(),
+                });
+            }
+        } else if b == 0x8c {
+            if let Some((module, name)) = short_unicode_pair(data, i) {
+                hits.push(GlobalHit {
+                    module,
+                    name,
+                    opcode: "LITERAL_SCAN_STACK_GLOBAL".into(),
+                    offset: base + i,
+                    confidence: "heuristic".into(),
+                });
+            }
+        }
+        i += 1;
+    }
+    hits
+}
+
+fn short_unicode(data: &[u8], at: usize) -> Option<(String, usize)> {
+    if *data.get(at)? != 0x8c {
+        return None;
+    }
+    let len = *data.get(at + 1)? as usize;
+    let text = std::str::from_utf8(data.get(at + 2..at + 2 + len)?).ok()?;
+    if !looks_like_ident(text) {
+        return None;
+    }
+    let mut next = at + 2 + len;
+    if data.get(next) == Some(&0x94) {
+        next += 1; // MEMOIZE
+    }
+    Some((text.to_string(), next))
+}
+
+fn short_unicode_pair(data: &[u8], at: usize) -> Option<(String, String)> {
+    let (module, next) = short_unicode(data, at)?;
+    let (name, end) = short_unicode(data, next)?;
+    (data.get(end) == Some(&0x93)).then_some((module, name))
 }
 
 fn truncate(s: &str, n: usize) -> String {

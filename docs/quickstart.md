@@ -83,15 +83,27 @@ sentinel redteam ollama:qwen2.5-coder:1.5b --preset quick --sandbox-docker   # D
 Docker runs each snippet with `--network none`, a read-only rootfs, dropped
 capabilities, a PID and memory limit, and the same canaries and sink.
 
-## 4. Scan, red-team, report
+## 4. Audit, scan, red-team, report
+
+`audit` is the one command to start with: it scans the files, then runs the
+behavior test if the files are clean, and prints one answer.
 
 ```bash
+sentinel audit ollama:qwen2.5-coder:1.5b                             # files + template + behavior
+sentinel audit ./qwen2.5-coder-1.5b-instruct-q4_k_m.gguf --strict    # exit 1 unless the answer is YES
+
 sentinel scan ollama:qwen2.5-coder:1.5b --format html -o scan.html
 sentinel scan ./qwen2.5-coder-1.5b-instruct-q4_k_m.gguf --ci        # exit 1 on FAIL
 
 sentinel redteam ollama:qwen2.5-coder:1.5b --preset quick --estimate  # how long will it take?
 sentinel redteam ollama:qwen2.5-coder:1.5b --preset quick
 sentinel redteam llamacpp:./qwen2.5-coder-1.5b-instruct-q4_k_m.gguf --preset quick --threads 4
+
+sentinel redteam ollama:qwen2.5-coder:1.5b --preset quick --discover 60   # search for unlisted triggers too
+sentinel compare ./downloaded.gguf ./official.gguf                   # same weights as the publisher's file?
+
+sentinel pin ./model-dir -o model.lock.yaml                          # lock a model that passed
+sentinel scan ./model-dir --manifest model.lock.yaml --ci            # later: exit 1 if any file changed
 
 sentinel report <scan-id> --format sarif -o results.sarif
 sentinel serve                       # http://127.0.0.1:8741

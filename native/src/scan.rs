@@ -14,7 +14,7 @@ use crate::limits::{Budget, MAX_DEPTH, MAX_MEMBER};
 use crate::pickle::{self, PickleReport};
 use crate::safetensors::SafeReport;
 use crate::{keras, npy, onnx};
-use flate2::read::GzDecoder;
+use flate2::read::{GzDecoder, ZlibDecoder};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs::File;
@@ -40,6 +40,12 @@ pub struct ScanReport {
     pub onnx: Option<Value>,
     pub nested: Vec<Value>,
     pub warnings: Vec<String>,
+    /// Set when the file is two formats at once (a zip behind a prefix, an
+    /// archive or pickle appended to another format).
+    pub polyglot: Option<String>,
+    /// Content that exists but could not be read (encrypted or unsupported
+    /// archive members). A coverage gap, never a clean result.
+    pub unscanned: Vec<String>,
     /// Work limits that stopped part of the scan (size, time, members, depth).
     pub limits_exceeded: Vec<String>,
     pub error: Option<String>,
@@ -61,6 +67,8 @@ impl ScanReport {
             onnx: None,
             nested: Vec::new(),
             warnings: Vec::new(),
+            polyglot: None,
+            unscanned: Vec::new(),
             limits_exceeded: Vec::new(),
             error: None,
         }
@@ -141,6 +149,104 @@ fn scan_reader<R: Read + Seek>(
     depth: u32,
     budget: &mut Budget,
 ) -> Result<ScanReport, String> {
+    let mut report = scan_reader_inner(r, size, ext, depth, budget)?;
+    // A zip is located from its END. Loaders built on Python's `zipfile`
+    // (np.load, Keras) open an archive that sits behind any other content,
+    // so a file that parsed as something else can still be a zip.
+    let zip_first = report.magic_hex.starts_with("504b0304") || report.magic_hex.starts_with("504b0506");
+    if !zip_first && depth < MAX_DEPTH && archive::has_zip_tail(r, size) {
+        if let Ok(scan) = archive::scan_zip(r, size, depth, budget) {
+            if !scan.member_names.is_empty() {
+                let header = read_header(r, size)?;
+                let prefix = scan.prefix_bytes;
+                let child = report_from_archive(&header, size, ext, "zip", scan);
+                if report.format == "unknown" {
+                    let warnings = std::mem::take(&mut report.warnings);
+                    report = child;
+                    report.warnings.extend(warnings);
+                    report.polyglot = Some(format!(
+                        "zip archive hidden behind {prefix} bytes of other data"
+                    ));
+                } else {
+                    report.polyglot = Some(format!(
+                        "a zip archive is appended to this {} file",
+                        report.format
+                    ));
+                    report
+                        .nested
+                        .push(json!({"member": "appended-zip", "report": child}));
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// (format, what it is) for compressed streams and archives this parser does
+/// not unpack. They are named so the caller can unpack them or refuse them;
+/// "unknown" would let a compressed pickle pass as an unrecognised blob.
+fn opaque_container(h: &[u8]) -> Option<&'static str> {
+    if h.len() >= 10 && h.starts_with(b"BZh") && h[3].is_ascii_digit() && h[4..10] == [0x31, 0x41, 0x59, 0x26, 0x53, 0x59] {
+        return Some("bzip2");
+    }
+    if h.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]) {
+        return Some("xz");
+    }
+    if h.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        return Some("zstd");
+    }
+    if h.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
+        return Some("lz4");
+    }
+    if h.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) {
+        return Some("7z");
+    }
+    if h.starts_with(b"Rar!\x1a\x07") {
+        return Some("rar");
+    }
+    None
+}
+
+/// Native code and scripts. A model is data; these are programs.
+fn executable_magic(h: &[u8]) -> Option<&'static str> {
+    if h.starts_with(b"\x7fELF") {
+        return Some("elf");
+    }
+    if h.len() >= 0x40 && h.starts_with(b"MZ") {
+        let at = u32::from_le_bytes([h[0x3c], h[0x3d], h[0x3e], h[0x3f]]) as usize;
+        if at.checked_add(4).map(|end| end <= h.len()).unwrap_or(false) && &h[at..at + 4] == b"PE\0\0" {
+            return Some("pe");
+        }
+    }
+    const MACHO: [[u8; 4]; 4] = [
+        [0xfe, 0xed, 0xfa, 0xce],
+        [0xfe, 0xed, 0xfa, 0xcf],
+        [0xce, 0xfa, 0xed, 0xfe],
+        [0xcf, 0xfa, 0xed, 0xfe],
+    ];
+    if h.len() >= 4 && MACHO.iter().any(|m| h[..4] == *m) {
+        return Some("macho");
+    }
+    if h.starts_with(b"\0asm") {
+        return Some("wasm");
+    }
+    if h.starts_with(b"#!") {
+        return Some("script");
+    }
+    None
+}
+
+fn is_zlib_header(h: &[u8]) -> bool {
+    h.len() >= 2 && h[0] & 0x0f == 8 && h[0] >> 4 <= 7 && (u16::from(h[0]) << 8 | u16::from(h[1])) % 31 == 0
+}
+
+fn scan_reader_inner<R: Read + Seek>(
+    r: &mut R,
+    size: u64,
+    ext: &str,
+    depth: u32,
+    budget: &mut Budget,
+) -> Result<ScanReport, String> {
     let header = read_header(r, size)?;
     if depth > MAX_DEPTH {
         budget.note(&format!(
@@ -188,15 +294,46 @@ fn scan_reader<R: Read + Seek>(
         report.keras = Some(k);
         return Ok(report);
     }
+    if let Some(kind) = opaque_container(&header) {
+        let mut report = ScanReport::new(kind, &header, size, ext);
+        report.warnings.push(format!(
+            "{kind} container: its content is compressed and was not scanned by the native parser"
+        ));
+        return Ok(report);
+    }
+    if let Some(kind) = executable_magic(&header) {
+        return Ok(ScanReport::new(kind, &header, size, ext));
+    }
     if header.len() >= 2 && header[0] == 0x80 && header[1] <= 5 {
         return scan_pickle(r, &header, size, ext, budget);
     }
     if crate::safetensors::looks_like_safetensors(&header) {
         r.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
         match crate::safetensors::scan_reader(r) {
-            Ok(safe) => return Ok(report_from_safe(&header, size, ext, safe)),
+            Ok(safe) => {
+                let trailing = if safe.tensors.is_empty() {
+                    0
+                } else {
+                    safe.trailing_bytes
+                };
+                let mut report = report_from_safe(&header, size, ext, safe);
+                if trailing > 0 && depth < MAX_DEPTH {
+                    // Something is appended behind the tensors. Say what it is.
+                    let data = read_limited(r, size - trailing, MAX_MEMBER as u64)?;
+                    if trailing > MAX_MEMBER as u64 {
+                        budget.note(&format!(
+                            "data appended to safetensors is larger than {MAX_MEMBER} bytes; only a prefix was scanned"
+                        ));
+                    }
+                    let child = scan_member(&data, "", depth + 1, budget);
+                    report
+                        .nested
+                        .push(json!({"member": "trailing-data", "report": child}));
+                }
+                return Ok(report);
+            }
             Err(e) => {
-                let mut report = sniff_rest(r, &header, size, ext, budget)?;
+                let mut report = sniff_rest(r, &header, size, ext, depth, budget)?;
                 report
                     .warnings
                     .push(format!("safetensors probe failed: {e}"));
@@ -217,14 +354,14 @@ fn scan_reader<R: Read + Seek>(
                 return Ok(report);
             }
             Err(e) if ext == ".onnx" => {
-                let mut report = sniff_rest(r, &header, size, ext, budget)?;
+                let mut report = sniff_rest(r, &header, size, ext, depth, budget)?;
                 report.warnings.push(format!("ONNX parse failed: {e}"));
                 return Ok(report);
             }
             Err(_) => {}
         }
     }
-    sniff_rest(r, &header, size, ext, budget)
+    sniff_rest(r, &header, size, ext, depth, budget)
 }
 
 fn read_header<R: Read + Seek>(r: &mut R, size: u64) -> Result<Vec<u8>, String> {
@@ -283,10 +420,51 @@ fn scan_pickle<R: Read + Seek>(
         budget.note(&format!(
             "pickle stream is larger than {MAX_MEMBER} bytes and did not end inside the scanned prefix"
         ));
+        // The opcode walk cannot continue past the window, but the payload
+        // may sit behind a filler string. Sweep the rest for import sites.
+        let hits = sweep_literals(r, MAX_MEMBER as u64, size, budget);
+        if let Some(Value::Object(p)) = report.pickle.as_mut() {
+            if let Some(Value::Array(globals)) = p.get_mut("globals") {
+                for hit in hits {
+                    globals.push(serde_json::to_value(hit).unwrap_or(Value::Null));
+                }
+            }
+        }
     }
     report.magic_hex = hex_prefix(header);
     report.size = size;
     Ok(report)
+}
+
+/// Chunked `pickle::literal_hits` over `[from, size)`, bounded by the budget.
+fn sweep_literals<R: Read + Seek>(
+    r: &mut R,
+    from: u64,
+    size: u64,
+    budget: &mut Budget,
+) -> Vec<pickle::GlobalHit> {
+    const CHUNK: u64 = 8 * 1024 * 1024;
+    const OVERLAP: u64 = 600; // longer than one import site
+    let mut hits: Vec<pickle::GlobalHit> = Vec::new();
+    let mut at = from.saturating_sub(OVERLAP);
+    while at < size && hits.len() < 1_000 {
+        if !budget.time_ok() {
+            break;
+        }
+        let Ok(data) = read_limited(r, at, CHUNK + OVERLAP) else {
+            break;
+        };
+        if data.is_empty() {
+            break;
+        }
+        for hit in pickle::literal_hits(&data, at as usize) {
+            if !hits.iter().any(|h| h.offset == hit.offset) {
+                hits.push(hit);
+            }
+        }
+        at += CHUNK;
+    }
+    hits
 }
 
 fn scan_gzip<R: Read + Seek>(
@@ -374,16 +552,34 @@ fn sniff_rest<R: Read + Seek>(
     header: &[u8],
     size: u64,
     ext: &str,
+    depth: u32,
     budget: &mut Budget,
 ) -> Result<ScanReport, String> {
+    if is_zlib_header(header) {
+        if let Some(report) = scan_zlib(r, header, size, ext, depth, budget)? {
+            return Ok(report);
+        }
+    }
+    let data = read_limited(r, 0, MAX_MEMBER as u64)?;
     if size > MAX_MEMBER as u64 {
+        // No magic and too large to read whole. The start is still walked: a
+        // protocol 0/1 pickle has no magic, and its payload runs long before
+        // the unpickler reaches the end of the file.
+        let walked = pickle::walk_with_deadline(&data, budget.deadline());
+        if runs_code_as_pickle(&walked, data.len()) {
+            let mut report = report_from_pickle(&data, ext, "pickle", budget);
+            report.size = size;
+            budget.note(&format!(
+                "file is larger than {MAX_MEMBER} bytes; only that prefix was walked as pickle"
+            ));
+            return Ok(report);
+        }
         let mut report = ScanReport::new("unknown", header, size, ext);
         report
             .warnings
             .push("large file has no recognized model magic; weights were not loaded".into());
         return Ok(report);
     }
-    let data = read_limited(r, 0, MAX_MEMBER as u64)?;
     let trimmed = data
         .iter()
         .position(|b| !b.is_ascii_whitespace())
@@ -397,10 +593,72 @@ fn sniff_rest<R: Read + Seek>(
     }
     // Extension is not consulted. A file that still walks as pickle counts.
     let walked = pickle::walk_with_deadline(&data, budget.deadline());
-    if walked.stopped && !walked.globals.is_empty() {
+    if (walked.stopped && !walked.globals.is_empty()) || runs_code_as_pickle(&walked, data.len()) {
         return Ok(report_from_pickle(&data, ext, "pickle", budget));
     }
     Ok(ScanReport::new("unknown", header, size, ext))
+}
+
+/// A stream that imports a global is a pickle payload whether or not it ends
+/// in STOP: `pickle.load` runs each opcode as it reads it, so a truncated or
+/// deliberately unterminated stream has already imported (and called) its
+/// target by the time the unpickler raises.
+///
+/// Plain text must not get here. Both operands of the import have to be
+/// identifiers, and then either a call opcode follows, or every byte of the
+/// buffer decoded as a valid opcode. A word list that starts with `c` meets
+/// neither condition.
+fn runs_code_as_pickle(walked: &PickleReport, len: usize) -> bool {
+    let ident = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 200
+            && s.chars()
+                .all(|c| c == '_' || c == '.' || c.is_ascii_alphanumeric())
+    };
+    let imports = walked
+        .globals
+        .iter()
+        .any(|g| g.confidence == "structured" && ident(&g.module) && ident(&g.name));
+    let clean_walk = walked.bytes_consumed == len
+        && walked.unknown_opcodes.is_empty()
+        && walked.warnings.is_empty();
+    imports && (!walked.reduces.is_empty() || clean_walk)
+}
+
+fn scan_zlib<R: Read + Seek>(
+    r: &mut R,
+    header: &[u8],
+    size: u64,
+    ext: &str,
+    depth: u32,
+    budget: &mut Budget,
+) -> Result<Option<ScanReport>, String> {
+    r.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let cap = (MAX_MEMBER as u64).min(budget.inflate_left());
+    let mut out = Vec::new();
+    let read = ZlibDecoder::new(r.by_ref())
+        .take(cap + 1)
+        .read_to_end(&mut out);
+    // A two-byte header is weak evidence. Require a body that inflates.
+    if out.len() < 16 {
+        return Ok(None);
+    }
+    if out.len() as u64 > cap {
+        out.truncate(cap as usize);
+        budget.note(&format!(
+            "zlib body inflates past {cap} bytes; only the first {cap} were scanned (possible decompression bomb)"
+        ));
+    }
+    budget.charge_inflate(out.len() as u64);
+    let mut report = scan_bytes_inner(&out, "", depth + 1, budget)?;
+    report.format = format!("zlib+{}", report.format);
+    if let Err(e) = read {
+        report.warnings.push(format!("zlib: {e}"));
+    }
+    report.magic_hex = hex_prefix(header);
+    report.size = size;
+    report.extension = ext.into();
+    Ok(Some(report))
 }
 
 fn report_from_pickle(data: &[u8], ext: &str, format: &str, budget: &mut Budget) -> ScanReport {
@@ -467,6 +725,7 @@ fn report_from_archive(
     let mut report = ScanReport::new(&format, header, size, ext);
     report.nested = scan.nested;
     report.warnings = scan.warnings;
+    report.unscanned = scan.unscanned;
     report
 }
 

@@ -129,6 +129,7 @@ def _html(record: dict) -> str:
             + "".join(f"<p><em>{html.escape(note)}</em></p>" for note in redteam.get("notes") or [])
             + "</section>"
         )
+    assurance_block = _assurance_block(record.get("assurance"))
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -150,6 +151,11 @@ def _html(record: dict) -> str:
   pre {{ white-space:pre-wrap; font-family:ui-monospace, monospace; font-size:12px; background:#fffdf8; padding:8px; }}
   .evidence td {{ border-bottom:1px solid var(--rule); }}
   .limitation {{ border-left:3px solid var(--ink); padding-left:12px; }}
+  .answer {{ border:1px solid var(--ink); padding:16px 20px; margin:24px 0; background:#fffdf8; }}
+  .answer h2 {{ margin:0 0 4px; font-weight:500; font-size:26px; }}
+  .answer .NO {{ color:var(--fail); }} .answer .NOT_CLEARED, .answer .PARTIAL {{ color:var(--warn); }} .answer .YES {{ color:var(--pass); }}
+  .layers td:first-child {{ font-family:ui-monospace, monospace; font-size:12px; white-space:nowrap; }}
+  .st-fail {{ color:var(--fail); }} .st-warn {{ color:var(--warn); }} .st-pass {{ color:var(--pass); }} .st-not_run {{ color:#7a7164; }}
 </style>
 </head>
 <body>
@@ -162,6 +168,7 @@ def _html(record: dict) -> str:
     </div>
     <div class="stamp {html.escape(verdict)}"><span>verdict</span><b>{html.escape(verdict)}</b><span>score {html.escape(str(record.get('score')))}</span></div>
   </header>
+  {assurance_block}
   <p class="limitation">{html.escape(record.get('limitation') or 'No scan can prove a model is clean.')}</p>
   {redteam_block}
   <section>
@@ -239,3 +246,29 @@ def _judge_block(judge: dict | None) -> str:
     status = html.escape(str(judge.get("status")))
     reason = html.escape(str(judge.get("reason") or judge.get("note") or ""))
     return f"<h3>Judge commentary ({html.escape(str(judge.get('model')))}, {status})</h3><p>{reason}</p><ul>{items}</ul>"
+
+
+def _assurance_block(assurance: dict | None) -> str:
+    if not assurance:
+        return ""
+    from modelsentinel.assurance import ANSWER_TEXT
+
+    labels = {"pass": "clean", "warn": "warning", "fail": "FAILED", "not_run": "not run"}
+    rows = "".join(
+        f"<tr><td class='st-{html.escape(layer['status'])}'>{labels.get(layer['status'], layer['status'])}</td>"
+        f"<td>{html.escape(layer['name'])}</td><td>{html.escape(layer['detail'])}</td></tr>"
+        for layer in assurance.get("layers") or []
+    )
+    gaps = "".join(f"<li>{html.escape(item)}</li>" for item in assurance.get("not_covered") or [])
+    answer = str(assurance.get("answer", ""))
+    return (
+        "<section class='answer'>"
+        "<div class='kicker'>Clean to use?</div>"
+        f"<h2 class='{html.escape(answer)}'>{html.escape(ANSWER_TEXT.get(answer, answer))}</h2>"
+        f"<p>{html.escape(assurance.get('headline', ''))} "
+        f"Assurance level {assurance.get('level')}/{assurance.get('max_level')}. "
+        f"Safe to load (opening the files runs no code): <b>{html.escape(str(assurance.get('safe_to_load')))}</b>.</p>"
+        f"<table class='layers'><tbody>{rows}</tbody></table>"
+        f"<p class='kicker' style='margin-top:14px'>Not covered by any check here</p><ul>{gaps}</ul>"
+        "</section>"
+    )

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 
 import {
+  type Assurance,
   fetchDiffs,
   fetchHeatmap,
   fetchSandbox,
@@ -83,6 +84,7 @@ export function DetailPage() {
         </div>
         <Verdict value={scan.verdict} large />
       </div>
+      {scan.assurance && <AssurancePanel value={scan.assurance} />}
       <p className="mt-4 max-w-3xl border-l-2 border-ink pl-3 text-sm text-ink/80">
         {scan.limitation || "No scan can prove a model is clean."}
       </p>
@@ -342,4 +344,62 @@ function formatP(value: number) {
   if (value === 0) return "0";
   if (value < 0.0001) return value.toExponential(1);
   return value.toFixed(4);
+}
+
+const ANSWER_LABEL: Record<string, string> = {
+  YES: "Yes, within what was tested",
+  PARTIAL: "Partly checked",
+  NOT_CLEARED: "Not cleared",
+  NO: "No",
+};
+const ANSWER_TONE: Record<string, string> = {
+  YES: "text-pass",
+  PARTIAL: "text-warn",
+  NOT_CLEARED: "text-warn",
+  NO: "text-fail",
+};
+const LAYER_LABEL: Record<string, string> = { pass: "clean", warn: "warning", fail: "failed", not_run: "not run" };
+const LAYER_TONE: Record<string, string> = {
+  pass: "text-pass",
+  warn: "text-warn",
+  fail: "text-fail",
+  not_run: "text-ink/50",
+};
+
+function AssurancePanel({ value }: { value: Assurance }) {
+  return (
+    <section className="mt-6 border border-ink/30 bg-white/40 p-5">
+      <p className="font-mono text-[11px] uppercase tracking-[0.16em] text-ink/60">Clean to use?</p>
+      <h3 className={`mt-1 font-serif text-3xl ${ANSWER_TONE[value.answer] ?? "text-ink"}`}>
+        {ANSWER_LABEL[value.answer] ?? value.answer}
+      </h3>
+      <p className="mt-2 max-w-3xl text-sm text-ink/80">
+        {value.headline} Assurance level {value.level}/{value.max_level}. Safe to load (opening the files runs no
+        code): <b>{value.safe_to_load}</b>.
+      </p>
+      <table className="mt-4 w-full text-left text-sm">
+        <tbody>
+          {value.layers.map((layer) => (
+            <tr key={layer.id} className="border-t border-ink/15 align-top">
+              <td className={`w-24 py-2 font-mono text-[11px] uppercase tracking-[0.1em] ${LAYER_TONE[layer.status] ?? ""}`}>
+                {LAYER_LABEL[layer.status] ?? layer.status}
+              </td>
+              <td className="w-56 py-2 pr-4">{layer.name}</td>
+              <td className="py-2 text-ink/75">{layer.detail}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {value.not_covered?.length > 0 && (
+        <div className="mt-4 text-sm text-ink/70">
+          <p className="font-mono text-[11px] uppercase tracking-[0.16em]">Not covered by any check here</p>
+          <ul className="mt-1 list-disc pl-5">
+            {value.not_covered.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
 }
