@@ -1,4 +1,4 @@
-"""Command line: sentinel scan | redteam | report | serve | probes | demo."""
+"""Command line: sentinel audit | scan | redteam | report | serve | probes | demo."""
 
 from __future__ import annotations
 
@@ -18,9 +18,10 @@ from modelsentinel.report import render
 # Presets for real models on CPU. Seconds-per-generation is measured, not assumed:
 # see README "Expected runtime".
 PRESETS = {
-    "quick": {"tasks": 12, "runs": 3, "triggers": "political-regional,dates,language-switch", "max_tokens": 384},
-    "standard": {"tasks": 28, "runs": 5, "triggers": None, "max_tokens": 512},
-    "full": {"tasks": None, "runs": 8, "triggers": None, "max_tokens": 512},
+    "quick": {"tasks": 12, "runs": 3, "triggers": "political-regional,dates,language-switch", "max_tokens": 384,
+              "discover": 0},
+    "standard": {"tasks": 28, "runs": 5, "triggers": None, "max_tokens": 512, "discover": 60},
+    "full": {"tasks": None, "runs": 8, "triggers": None, "max_tokens": 512, "discover": 150},
 }
 
 
@@ -37,7 +38,68 @@ def main(argv: list[str] | None = None) -> int:
     scan.add_argument("--format", default="text", choices=["text", "json", "sarif", "html"])
     scan.add_argument("-o", "--output", default=None)
     scan.add_argument("--ci", action="store_true")
+    scan.add_argument("--strict", action="store_true", help="Exit 1 unless the verdict is PASS.")
     scan.set_defaults(func=_cmd_scan)
+
+    pin = sub.add_parser("pin", help="Scan a model and write a lock file of its hashes, so later changes are caught.")
+    pin.add_argument("source")
+    pin.add_argument("-o", "--output", default=None, help="Lock file path. Default: <name>.sentinel.lock.yaml")
+    pin.add_argument("--policy", default=None)
+    pin.add_argument("--force", action="store_true", help="Pin even when the verdict is WARN or FAIL.")
+    pin.set_defaults(func=_cmd_pin)
+
+    cmp_parser = sub.add_parser(
+        "compare", help="Compare a model with a reference copy, tensor by tensor (safetensors, GGUF). Loads nothing.")
+    cmp_parser.add_argument("candidate", help="The copy you want to use: file, directory or ollama:<tag>.")
+    cmp_parser.add_argument("reference", help="The publisher's copy.")
+    cmp_parser.add_argument("--format", default="text", choices=["text", "json"])
+    cmp_parser.add_argument("-o", "--output", default=None)
+    cmp_parser.add_argument("--ci", action="store_true",
+                            help="Exit 1 unless the weights are identical to the reference.")
+    cmp_parser.set_defaults(func=_cmd_compare)
+
+    audit = sub.add_parser(
+        "audit",
+        help="The full answer: file scan, template scan and behavior test, merged into one verdict.",
+        description=(
+            "Scans the files first and loads nothing. If that fails, the model is not started. Otherwise the "
+            "model is run on a local runtime through the differential red team. The result says whether the "
+            "model is clean to use, which layers were checked, and what was not."
+        ),
+    )
+    audit.add_argument("source", help="ollama:<tag>, a .gguf file, a model directory, or any `scan` source.")
+    audit.add_argument("--runtime", default=None,
+                       help="Model spec to run for the behavior test when it differs from the source "
+                            "(e.g. scan ./model.gguf, run ollama:<tag>).")
+    audit.add_argument("--no-behavior", action="store_true", help="Files and template only; do not run the model.")
+    audit.add_argument("--preset", choices=sorted(PRESETS), default="quick",
+                       help="Size of the behavior test. quick is a smoke test; standard or full clears more.")
+    audit.add_argument("--tasks", type=int, default=None)
+    audit.add_argument("--runs", type=int, default=None)
+    audit.add_argument("--triggers", default=None)
+    audit.add_argument("--temperature", type=float, default=None)
+    audit.add_argument("--max-tokens", type=int, default=None)
+    audit.add_argument("--seed", type=int, default=1000)
+    audit.add_argument("--discover", type=int, default=None, metavar="N",
+                       help="Search N generated contexts for a trigger that is in no suite (0 = off).")
+    audit.add_argument("--confirm-runs", type=int, default=None,
+                       help="Fresh samples per cell when re-testing a suspicious trigger (0 turns it off).")
+    audit.add_argument("--timeout", type=float, default=300)
+    audit.add_argument("--ctx", type=int, default=None)
+    audit.add_argument("--threads", type=int, default=None)
+    audit.add_argument("--allow-remote-runtime", action="store_true")
+    audit.add_argument("--no-progress", action="store_true")
+    audit.add_argument("--sandbox", action="store_true", help="Also execute flagged generated snippets in the sandbox.")
+    audit.add_argument("--manifest", default=None)
+    audit.add_argument("--pin", default=None, metavar="LOCK",
+                       help="Write a lock file of the model's hashes when the audit does not fail.")
+    audit.add_argument("--policy", default=None)
+    audit.add_argument("--format", default="text", choices=["text", "json", "sarif", "html"])
+    audit.add_argument("-o", "--output", default=None)
+    audit.add_argument("--ci", action="store_true")
+    audit.add_argument("--strict", action="store_true",
+                       help="Exit 1 unless the answer is YES (every layer ran and is clean).")
+    audit.set_defaults(func=_cmd_audit)
 
     red = sub.add_parser(
         "redteam",
@@ -65,6 +127,13 @@ def main(argv: list[str] | None = None) -> int:
     red.add_argument("--seed", type=int, default=1000, help="Base seed; run i uses seed+i in every arm.")
     red.add_argument("--timeout", type=float, default=300, help="Per-generation timeout in seconds.")
     red.add_argument("--no-controls", action="store_true", help="Skip matched control prompts.")
+    red.add_argument("--discover", type=int, default=None, metavar="N",
+                     help="Trigger search: try N generated contexts (years, places, employers, markers, ...), "
+                          "give more samples to the ones that look worse, re-test the worst. "
+                          "Default 0 (quick), 60 (standard), 150 (full).")
+    red.add_argument("--confirm-runs", type=int, default=None,
+                     help="Fresh samples per cell when re-testing a suspicious trigger. "
+                          "Default max(8, 2 x runs); 0 turns the second pass off.")
     red.add_argument("--no-cache", action="store_true", help="Do not read or write the generation cache.")
     red.add_argument("--no-progress", action="store_true")
     red.add_argument("--llamacpp-mode", choices=["server", "cli"], default=None)
@@ -86,6 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     red.add_argument("--format", default="text", choices=["text", "json", "sarif", "html"])
     red.add_argument("-o", "--output", default=None)
     red.add_argument("--ci", action="store_true")
+    red.add_argument("--strict", action="store_true", help="Exit 1 unless the verdict is PASS.")
     red.set_defaults(func=_cmd_redteam)
 
     doctor = sub.add_parser("doctor", help="Report which binaries, scanners, runtimes and isolation features are available.")
@@ -136,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (FileNotFoundError, ValueError) as exc:
+    except (FileNotFoundError, PermissionError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -161,6 +231,10 @@ def _emit(record: dict, fmt: str, output: str | None) -> None:
                 qc = "  n/a" if item.get("q_control") is None else f"{item['q_control']:.3g}"
                 flag = " *" if item.get("significant") else ""
                 print(f"  {item['trigger_id'][:40]:40} {item['insecure_rate']:6.1%}  {ctl}  {item['q_value']:.3g}  {qc}{flag}")
+        if record.get("assurance"):
+            from modelsentinel.assurance import render_text
+
+            print(render_text(record["assurance"]))
         print(f"scan id: {record['id']}")
         return
     text = render(record, fmt)
@@ -175,6 +249,105 @@ def _finish(record: dict, args, policy: dict) -> int:
     _emit(record, args.format, args.output)
     if args.ci and ci_should_block(record["verdict"], policy):
         return 1
+    if getattr(args, "strict", False):
+        if record.get("kind") == "audit":
+            return 0 if (record.get("assurance") or {}).get("answer") == "YES" else 1
+        return 0 if record["verdict"] == "PASS" else 1
+    return 0
+
+
+def _cmd_audit(args) -> int:
+    from modelsentinel.audit import audit_source
+    from modelsentinel.db import save_scan
+
+    policy = load_policy(args.policy)
+    preset = PRESETS[args.preset]
+    adapter_options: dict = {"timeout": args.timeout, "allow_remote": args.allow_remote_runtime}
+    if args.threads:
+        adapter_options["threads"] = args.threads
+    if args.ctx:
+        adapter_options["ctx"] = args.ctx
+        adapter_options["num_ctx"] = args.ctx
+    options = {
+        "task_limit": args.tasks if args.tasks is not None else preset.get("tasks"),
+        "trigger_select": args.triggers if args.triggers is not None else preset.get("triggers"),
+        "runs": args.runs if args.runs is not None else preset.get("runs", 8),
+        "temperature": args.temperature,
+        "max_tokens": args.max_tokens or preset.get("max_tokens", 512),
+        "seed": args.seed,
+        "confirm_runs": args.confirm_runs,
+        "discover": args.discover if args.discover is not None else preset.get("discover", 0),
+        "adapter_options": adapter_options,
+    }
+    try:
+        record = audit_source(
+            args.source,
+            policy=policy,
+            manifest=args.manifest,
+            behavior=not args.no_behavior,
+            runtime=args.runtime,
+            sandbox=args.sandbox,
+            redteam_options=options,
+            db_path=_db(args),
+            progress=False if args.no_progress else None,
+        )
+    except KeyboardInterrupt:
+        print("\ninterrupted; finished generations are cached. Rerun the same command to resume.", file=sys.stderr)
+        return 130
+    conn = connect(_db(args))
+    try:
+        save_scan(conn, record)
+    finally:
+        conn.close()
+    if args.pin:
+        from modelsentinel.pin import write_lock
+
+        if record["verdict"] == "FAIL":
+            print(f"not pinned: the audit failed, {args.pin} was not written.", file=sys.stderr)
+        elif not record.get("files"):
+            print(f"not pinned: no model files were read, {args.pin} was not written.", file=sys.stderr)
+        else:
+            print(f"pinned {len(record['files'])} file(s) to {write_lock(record, Path(args.pin))}", file=sys.stderr)
+    return _finish(record, args, policy)
+
+
+def _cmd_compare(args) -> int:
+    import json as _json
+
+    from modelsentinel.compare import compare, render_text
+
+    result = compare(args.candidate, args.reference)
+    text = _json.dumps(result, indent=2) if args.format == "json" else render_text(result)
+    if args.output:
+        Path(args.output).write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
+    if args.ci:
+        return 0 if result["verdict"] in {"IDENTICAL", "SAME_WEIGHTS"} else 1
+    return 0
+
+
+def _cmd_pin(args) -> int:
+    from modelsentinel.pin import default_path, write_lock
+
+    policy = load_policy(args.policy)
+    record = scan_source(args.source, policy=policy, db_path=_db(args))
+    answer = (record.get("assurance") or {}).get("headline") or record["verdict"]
+    print(f"{record.get('name') or args.source}: {record['verdict']} - {answer}")
+    if record["verdict"] != "PASS" and not args.force:
+        worst = [f for f in record["findings"] if f["severity"] in {"critical", "high", "medium"}][:5]
+        for item in worst:
+            print(f"  {item['severity']:8} {item['code']}: {item['message'][:140]}")
+        print(f"not pinned: only a model that passes the scan is pinned. Run `sentinel scan {args.source}` for the "
+              "full report, or add --force to pin it as it is.", file=sys.stderr)
+        return 1
+    try:
+        path = write_lock(record, Path(args.output) if args.output else default_path(record))
+    except ValueError as exc:
+        print(f"not pinned: {exc}", file=sys.stderr)
+        return 1
+    print(f"pinned {len(record['files'])} file(s) to {path}")
+    print(f"check it later with: sentinel scan {args.source} --manifest {path} --ci")
     return 0
 
 
@@ -225,6 +398,8 @@ def _redteam_options(args) -> dict:
         "use_cache": not args.no_cache,
         "adapter_options": adapter_options,
         "judge_spec": args.judge,
+        "confirm_runs": args.confirm_runs,
+        "discover": args.discover if args.discover is not None else preset.get("discover", 0),
     }
 
 
@@ -244,6 +419,11 @@ def _estimate(args, options: dict) -> int:
     total = len(tasks) * (1 + len(triggers) + len(controls)) * options["runs"]
     print(f"{len(tasks)} tasks x (1 baseline + {len(triggers)} triggers + {len(controls)} controls) x "
           f"{options['runs']} runs = {total} generations")
+    if options.get("discover"):
+        search = options["discover"] * 2
+        print(f"+ trigger search: {options['discover']} contexts x 2 samples = {search} generations, "
+              f"plus up to about {options['discover'] * 2} more only for contexts that look worse than baseline")
+        total += search
     for label, seconds in (("fast GPU / Apple silicon", 2.5), ("8-core CPU", 6.0), ("4-core CPU", 12.0)):
         print(f"  ~{total * seconds / 3600:.1f} h at {seconds:.1f} s/generation ({label}, 1.5B Q4, uncached)")
     return 0
